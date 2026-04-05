@@ -138,8 +138,21 @@ bool RTXDI_StreamLocalLightAtUVIntoReservoir(
     inout RAB_LightSample o_selectedSample)
 {
     RAB_LightSample candidateSample = RAB_SamplePolymorphicLight(lightInfo, surface, uv);
+
+    // The source PDF q(x), aka how likely were we to draw this light sample.
     float blendedSourcePdf = RTXDI_LightBrdfMisWeight(surface, candidateSample, 1.0 / invSourcePdf,
         sampleParams.localLightMisWeight, false, sampleParams);
+
+    // Compute the target PDF (p-hat), aka how useful this sample is,
+    // for the given light sample relative to a surface
+    //
+    // Note: This is not an actual probability density function, but a quantity proportional
+    // to the reflected radiance that is used for MIS weighting.
+    // The best implementation would be taking visibility into account (with raytracing),
+    // but that would be prohibitively expensive.
+    // 
+    // Internally, this is called:
+    //  "return calcLuminance(ShadeSurfaceWithLightSample(lightSample, surface));
     float targetPdf = RAB_GetLightSampleTargetPdfForSurface(candidateSample, surface);
     float risRnd = RAB_GetNextRandom(rng);
 
@@ -147,6 +160,12 @@ bool RTXDI_StreamLocalLightAtUVIntoReservoir(
     {
         return false;
     }
+
+    // The random number used for picking this light or not.
+    // Observation: If the light is selected in this iteration, IT DOES NOT MEAN it will
+    // be the final section. This function is called X number of times. The first time it is
+    // called, reservoir.weightSum == risWeight, so it is guaranteed to be selected.
+    // The second time, reservoir.weightSum = risWeight1 + risWeight2, and so on.
     bool selected = RTXDI_StreamSample(state, lightIndex, uv, risRnd, targetPdf, 1.0 / blendedSourcePdf);
 
     if (selected) {
@@ -289,8 +308,14 @@ RTXDI_DIReservoir RTXDI_SampleLocalLightsInternal(
     {
         uint lightIndex;
         RAB_LightInfo lightInfo;
+
+        // Without light presampling, this is simply the number of lights.
+        // The more lights there are in the scene, the lower the probability of selecting any given light,
+        // so this makes some sense as an inverse source PDF.
         float invSourcePdf;
 
+        // This selects a light, randomly. If light presampling is enabled (e.g. ReGIR), it will sample from
+        // the presampled buffer (grid or other space division)
         RTXDI_SelectNextLocalLight(lightSelectionContext, rng, lightInfo, lightIndex, invSourcePdf);
         float2 uv = RTXDI_RandomlySelectLocalLightUV(rng);
         bool zeroPdf = RTXDI_StreamLocalLightAtUVIntoReservoir(rng, sampleParams, surface, lightIndex, uv, invSourcePdf, lightInfo, state, o_selectedSample);

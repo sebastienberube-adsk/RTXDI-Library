@@ -39,6 +39,34 @@ struct RTXDI_DIReservoir
     float weightSum;
 
     // Target PDF of the selected sample
+    // In practice, this is typically the luminance of the light sample on the surface:
+    // e.g.
+    //  Compute the target PDF (p-hat) for the given light sample relative to a surface
+    //  float RAB_GetLightSampleTargetPdfForSurface(RAB_LightSample lightSample, RAB_Surface surface)
+    //  {
+    //     //Second-best implementation: the PDF is proportional to the reflected radiance.
+    //     // The best implementation would be taking visibility into account,
+    //     // but that would be prohibitively expensive.
+    //     return calcLuminance(ShadeSurfaceWithLightSample(lightSample, surface));
+    //  }
+    // The contract for the result is:
+    //    It must be non-negative
+    //    It must be proportional to how desirable the sample is (ideally proportional to reflected radiance)
+    //    It must be consistent — same function for all lights and surfaces
+    //    The absolute scale doesn't matter (cancels out in finalization)
+    //
+    // Note:
+    // It is a little weird to call this the targetPdf.
+    //  - Not a PDF: It's an unnormalized importance function, p^(x) 
+    //     It doesn't integrate to 1, and it has no units of "per solid angle" or "per area."
+    //     The RIS literature calls it the "target distribution" or "target function," and it
+    //     only needs to be proportional to the distribution you'd like to sample from.
+    //     Calling it a "pdf" is a misnomer inherited from the ReSTIR paper, which uses p^
+    //     notation but casually refers to it as a "target PDF."
+    // - Not a function: The reservoir stores a single scalar - p^(x*) evaluated at the selected sample x*,
+    //   rather than an actual function. The actual function exists only implicitly
+    //   (as RAB_GetLightSampleTargetPdfForSurface), which can be called on any sample. The stored value
+    //   is just one evaluation of it.
     float targetPdf;
 
     // Number of samples considered for this reservoir (pairwise MIS makes this a float)
@@ -243,9 +271,12 @@ bool RTXDI_StreamSample(
     uint lightIndex,
     float2 uv,
     float random,
-    float targetPdf,
-    float invSourcePdf)
+    float targetPdf,     // Luminance of the light on the surface
+    float invSourcePdf)  // Not sure what this thing means.
 {
+    // Observation: 
+    // This function looks
+
     // What's the current weight
     float risWeight = targetPdf * invSourcePdf;
 
@@ -313,27 +344,79 @@ bool RTXDI_InternalSimpleResample(
 // Algorithm (4) from the ReSTIR paper, Combining the streams of multiple reservoirs.
 // Normalization - Equation (6) - is postponed until all reservoirs are combined.
 bool RTXDI_CombineDIReservoirs(
-    inout RTXDI_DIReservoir reservoir,
-    const RTXDI_DIReservoir newReservoir,
-    float random,
-    float targetPdf)
+    inout RTXDI_DIReservoir reservoir,    // the accumulator reservoir, which is assumed to be in unfinalized raw form (streaming form)
+    const RTXDI_DIReservoir newReservoir, // the reservoir to combine, which is assumed to be in finalized form (i.e., weightSum is already divided by M)
+    float random,                         
+    float targetPdf)                      // targetPdf of the newReservoir. This is typically the luminance of the light sample in newReservoir, but can be overridden to account for differences in normalization between reservoirs.
 {
-    return RTXDI_InternalSimpleResample(
+    // Originally:
+    /*return RTXDI_InternalSimpleResample(
         reservoir,
         newReservoir,
         random,
         targetPdf,
         newReservoir.weightSum * newReservoir.M,
         newReservoir.M
-    );
+    );*/
+
+    // Note: the code below is equivalent to the above call to RTXDI_InternalSimpleResample,
+    // but with some additional comments and observations for clarity.
+    
+    // Here, the reservoir is scaled back according to the number of samples (M) that were considered
+    // for that reservoir.
+    // Note that this step is not exactly the inverse of the finalization step, because the finalization
+    // step divides "newReservoir.weightSum" by sampleParams.numMisSamples, which is typically the sum of all MIS samples
+    // (Brdf, LocalLights, env maps).
+    // In practice, this means if there are 8 local lights samples and 1 BRDF sample, the risWeight
+    // of the Brdf becomes smaller (1/9) than the local lights risWeights (8/9), to balance things out.
+    float sampleNormalization = newReservoir.weightSum * newReservoir.M;
+    float sampleM = newReservoir.M; // Number of samples considered for this reservoir 
+
+    // What's the current weight (times any prior-step RIS normalization factor)
+    float risWeight = targetPdf * sampleNormalization;
+
+    // Our *effective* candidate pool is the sum of our candidates plus those of our neighbors
+    reservoir.M += sampleM;
+
+    // Update the weight sum
+    reservoir.weightSum += risWeight;
+
+    // Observation on fairness of this process:
+    //   - If the accumulator reservoir is empty (M=0), the new reservoir is always selected (unless empty).
+    //   - If the new reservoir targetPdf is twice the value of the initial accumulator weightSum,
+    //     the the new reservoir has 2:1 (66%) chance to be selected.
+    //   - We can think of this in light sample contribution: a light has a chance to be selected which is 
+    //     proportional to its contribution to the surface luminance.
+    // Decide if we will randomly pick this sample.
+    bool selectSample = (random * reservoir.weightSum < risWeight);
+
+    // If we did select this sample, update the relevant data
+    if (selectSample)
+    {
+        reservoir.lightData = newReservoir.lightData;
+        reservoir.uvData = newReservoir.uvData;
+        reservoir.targetPdf = targetPdf;
+        reservoir.packedVisibility = newReservoir.packedVisibility;
+        reservoir.spatialDistance = newReservoir.spatialDistance;
+        reservoir.age = newReservoir.age;
+    }
+
+    return selectSample;
 }
 
 // Performs normalization of the reservoir after streaming. Equation (6) from the ReSTIR paper.
+// Note:
+//  Called from RTXDI_SampleBrdf():
+//     RTXDI_FinalizeResampling(state, 1.0, sampleParams.numMisSamples); // Where sampleParams.numMisSamples = 8 + 1
+//  Called from RTXDI_SampleLocalLightsInternal() as follow:
+//     RTXDI_FinalizeResampling(state, 1.0, sampleParams.numMisSamples); // Where sampleParams.numMisSamples = 8 + 1
 void RTXDI_FinalizeResampling(
-    inout RTXDI_DIReservoir reservoir,
+    inout RTXDI_DIReservoir reservoir, 
     float normalizationNumerator,
     float normalizationDenominator)
 {
+    // The denominator is typically the number of Mis Samples (e.g. 8+1), at least in the case
+    // of RTXDI_SampleBrdf() and RTXDI_SampleLocalLightsInternal().
     float denominator = reservoir.targetPdf * normalizationDenominator;
 
     reservoir.weightSum = (denominator == 0.0) ? 0.0 : (reservoir.weightSum * normalizationNumerator) / denominator;
